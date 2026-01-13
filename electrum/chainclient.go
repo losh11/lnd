@@ -8,14 +8,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ltcsuite/ltcd/ltcutil"
+	"github.com/checksum0/go-electrum/electrum"
 	"github.com/ltcsuite/ltcd/chaincfg"
 	"github.com/ltcsuite/ltcd/chaincfg/chainhash"
+	"github.com/ltcsuite/ltcd/ltcutil"
 	"github.com/ltcsuite/ltcd/wire"
 	"github.com/ltcsuite/ltcwallet/chain"
 	"github.com/ltcsuite/ltcwallet/waddrmgr"
 	"github.com/ltcsuite/ltcwallet/wtxmgr"
-	"github.com/checksum0/go-electrum/electrum"
 )
 
 const (
@@ -489,20 +489,29 @@ func (c *ChainClient) FilterBlocks(
 	// history for each watched address and check if any transactions
 	// appeared in the requested block range.
 
-	totalAddrs := len(req.ExternalAddrs) + len(req.InternalAddrs)
-	log.Infof("FilterBlocks: scanning %d blocks for %d addresses "+
+	log.Infof("FilterBlocks: scanning %d blocks for addresses "+
 		"(using %d concurrent workers)",
-		len(req.Blocks), totalAddrs, addressScanConcurrency)
+		len(req.Blocks), addressScanConcurrency)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
 	// Combine all addresses into a single slice for parallel processing.
+	// Filter out MWEB addresses as they are not supported by Electrum.
+	totalAddrs := len(req.ExternalAddrs) + len(req.InternalAddrs)
 	allAddrs := make([]ltcutil.Address, 0, totalAddrs)
 	for _, addr := range req.ExternalAddrs {
+		// Skip MWEB addresses - they're not supported by Electrum.
+		if _, isMWEB := addr.(*ltcutil.AddressMweb); isMWEB {
+			continue
+		}
 		allAddrs = append(allAddrs, addr)
 	}
 	for _, addr := range req.InternalAddrs {
+		// Skip MWEB addresses - they're not supported by Electrum.
+		if _, isMWEB := addr.(*ltcutil.AddressMweb); isMWEB {
+			continue
+		}
 		allAddrs = append(allAddrs, addr)
 	}
 
@@ -801,17 +810,29 @@ func (c *ChainClient) Rescan(startHash *chainhash.Hash,
 	addrs []ltcutil.Address,
 	outpoints map[wire.OutPoint]ltcutil.Address) error {
 
-	log.Infof("Starting rescan from block %s with %d addresses and "+
-		"%d outpoints", startHash, len(addrs), len(outpoints))
+	// Filter out MWEB addresses as they are not supported by Electrum.
+	filteredAddrs := make([]ltcutil.Address, 0, len(addrs))
+	for _, addr := range addrs {
+		if _, isMWEB := addr.(*ltcutil.AddressMweb); isMWEB {
+			log.Debugf("Skipping MWEB address in rescan: %s",
+				addr.EncodeAddress())
+			continue
+		}
+		filteredAddrs = append(filteredAddrs, addr)
+	}
+
+	log.Infof("Starting rescan from block %s with %d addresses "+
+		"(%d filtered) and %d outpoints", startHash, len(filteredAddrs),
+		len(addrs)-len(filteredAddrs), len(outpoints))
 
 	// Log all addresses being watched for debugging.
-	for i, addr := range addrs {
+	for i, addr := range filteredAddrs {
 		log.Debugf("Rescan address %d: %s", i, addr.EncodeAddress())
 	}
 
 	// Store watched addresses and outpoints.
 	c.watchedAddrsMtx.Lock()
-	for _, addr := range addrs {
+	for _, addr := range filteredAddrs {
 		c.watchedAddrs[addr.EncodeAddress()] = addr
 	}
 	c.watchedAddrsMtx.Unlock()
@@ -871,13 +892,13 @@ func (c *ChainClient) Rescan(startHash *chainhash.Hash,
 
 		log.Infof("Rescan goroutine started for %d addresses from "+
 			"height %d (using %d concurrent workers)",
-			len(addrs), startHeight, addressScanConcurrency)
+			len(filteredAddrs), startHeight, addressScanConcurrency)
 
 		// Scan addresses in parallel using worker pool.
 		semaphore := make(chan struct{}, addressScanConcurrency)
 		var wg sync.WaitGroup
 
-		for i, addr := range addrs {
+		for i, addr := range filteredAddrs {
 			select {
 			case <-c.quit:
 				log.Info("Rescan aborted due to client shutdown")
@@ -1029,10 +1050,22 @@ func (c *ChainClient) scanAddressHistory(ctx context.Context,
 //
 // NOTE: This is part of the chain.Interface interface.
 func (c *ChainClient) NotifyReceived(addrs []ltcutil.Address) error {
-	log.Debugf("NotifyReceived called with %d addresses", len(addrs))
+	// Filter out MWEB addresses as they are not supported by Electrum.
+	filteredAddrs := make([]ltcutil.Address, 0, len(addrs))
+	for _, addr := range addrs {
+		if _, isMWEB := addr.(*ltcutil.AddressMweb); isMWEB {
+			log.Tracef("Skipping MWEB address in NotifyReceived: %s",
+				addr.EncodeAddress())
+			continue
+		}
+		filteredAddrs = append(filteredAddrs, addr)
+	}
+
+	log.Debugf("NotifyReceived called with %d addresses (%d filtered)",
+		len(filteredAddrs), len(addrs)-len(filteredAddrs))
 
 	c.watchedAddrsMtx.Lock()
-	for _, addr := range addrs {
+	for _, addr := range filteredAddrs {
 		log.Tracef("Watching address: %s", addr.EncodeAddress())
 		c.watchedAddrs[addr.EncodeAddress()] = addr
 	}
@@ -1047,7 +1080,7 @@ func (c *ChainClient) NotifyReceived(addrs []ltcutil.Address) error {
 
 		log.Debugf("Starting background scan for %d addresses "+
 			"(using %d concurrent workers)",
-			len(addrs), addressScanConcurrency)
+			len(filteredAddrs), addressScanConcurrency)
 
 		ctx, cancel := context.WithTimeout(
 			context.Background(), 30*time.Minute,
@@ -1058,7 +1091,7 @@ func (c *ChainClient) NotifyReceived(addrs []ltcutil.Address) error {
 		semaphore := make(chan struct{}, addressScanConcurrency)
 		var wg sync.WaitGroup
 
-		for i, addr := range addrs {
+		for i, addr := range filteredAddrs {
 			select {
 			case <-c.quit:
 				log.Info("NotifyReceived scan aborted due to client shutdown")
@@ -1087,7 +1120,7 @@ func (c *ChainClient) NotifyReceived(addrs []ltcutil.Address) error {
 		// Wait for all scans to complete.
 		wg.Wait()
 
-		log.Debugf("Finished background scan for %d addresses", len(addrs))
+		log.Debugf("Finished background scan for %d addresses", len(filteredAddrs))
 	}()
 
 	return nil
@@ -1540,10 +1573,14 @@ func (c *ChainClient) handleNewHeader(header *SubscribeHeadersResult) {
 func (c *ChainClient) checkAddressesInRange(ctx context.Context,
 	startHeight, endHeight int32) {
 
-	// Get snapshot of watched addresses.
+	// Get snapshot of watched addresses, filtering out MWEB addresses.
 	c.watchedAddrsMtx.RLock()
 	addrs := make([]ltcutil.Address, 0, len(c.watchedAddrs))
 	for _, addr := range c.watchedAddrs {
+		// Skip MWEB addresses - they're not supported by Electrum.
+		if _, isMWEB := addr.(*ltcutil.AddressMweb); isMWEB {
+			continue
+		}
 		addrs = append(addrs, addr)
 	}
 	c.watchedAddrsMtx.RUnlock()
@@ -1659,6 +1696,10 @@ func (c *ChainClient) checkWatchedAddresses(ctx context.Context,
 	c.watchedAddrsMtx.RLock()
 	addrs := make([]ltcutil.Address, 0, len(c.watchedAddrs))
 	for _, addr := range c.watchedAddrs {
+		// Skip MWEB addresses - they're not supported by Electrum.
+		if _, isMWEB := addr.(*ltcutil.AddressMweb); isMWEB {
+			continue
+		}
 		addrs = append(addrs, addr)
 	}
 	c.watchedAddrsMtx.RUnlock()
