@@ -107,6 +107,26 @@ type ChainClient struct {
 	historyCacheMtx sync.RWMutex
 	historyCache    map[string][]*electrum.GetMempoolResult
 
+	// subscriptions manages active scripthash subscriptions for real-time
+	// notifications. Maps scripthash -> subscription object.
+	subscriptionsMtx sync.RWMutex
+	subscriptions    map[string]*electrum.ScripthashSubscription
+
+	// addressToScripthash maps addresses to their scripthashes for
+	// reverse lookup when notifications arrive.
+	addressToScripthashMtx sync.RWMutex
+	addressToScripthash    map[string]string
+
+	// usedAddresses tracks addresses that have received transactions.
+	// This is used to prevent gap limit issues by ensuring the wallet
+	// knows which addresses have been used.
+	usedAddressesMtx sync.RWMutex
+	usedAddresses    map[string]int32 // address -> first use height
+
+	// notificationHandlers tracks active notification handler goroutines.
+	notificationHandlersMtx sync.Mutex
+	notificationHandlers    sync.WaitGroup
+
 	quit chan struct{}
 	wg   sync.WaitGroup
 }
@@ -127,16 +147,19 @@ func NewChainClient(client *Client, chainParams *chaincfg.Params,
 	}
 
 	return &ChainClient{
-		client:           client,
-		restClient:       restClient,
-		chainParams:      chainParams,
-		headerCache:      make(map[chainhash.Hash]*wire.BlockHeader),
-		heightToHash:     make(map[int32]*chainhash.Hash),
-		notificationChan: make(chan interface{}, 2100),
-		watchedAddrs:     make(map[string]ltcutil.Address),
-		watchedOutpoints: make(map[wire.OutPoint]ltcutil.Address),
-		historyCache:     make(map[string][]*electrum.GetMempoolResult),
-		quit:             make(chan struct{}),
+		client:              client,
+		restClient:          restClient,
+		chainParams:         chainParams,
+		headerCache:         make(map[chainhash.Hash]*wire.BlockHeader),
+		heightToHash:        make(map[int32]*chainhash.Hash),
+		notificationChan:    make(chan interface{}, 2100),
+		watchedAddrs:        make(map[string]ltcutil.Address),
+		watchedOutpoints:    make(map[wire.OutPoint]ltcutil.Address),
+		historyCache:        make(map[string][]*electrum.GetMempoolResult),
+		subscriptions:       make(map[string]*electrum.ScripthashSubscription),
+		addressToScripthash: make(map[string]string),
+		usedAddresses:       make(map[string]int32),
+		quit:                make(chan struct{}),
 	}
 }
 
@@ -247,10 +270,29 @@ func (c *ChainClient) Stop() {
 
 	log.Info("Stopping Electrum chain client")
 
+	// Signal shutdown to all goroutines.
 	close(c.quit)
+
+	// Wait for notification handlers to complete.
+	log.Debug("Waiting for notification handlers to shut down...")
+	c.notificationHandlers.Wait()
+
+	// Unsubscribe from all scripthashes.
+	c.subscriptionsMtx.Lock()
+	for scripthash, sub := range c.subscriptions {
+		if err := sub.Remove(scripthash); err != nil {
+			log.Debugf("Failed to unsubscribe from scripthash %s: %v",
+				scripthash, err)
+		}
+	}
+	c.subscriptions = make(map[string]*electrum.ScripthashSubscription)
+	c.subscriptionsMtx.Unlock()
+
+	log.Debug("Waiting for main goroutines to complete...")
 	c.wg.Wait()
 
 	close(c.notificationChan)
+	log.Info("Electrum chain client stopped")
 }
 
 // WaitForShutdown blocks until the client has finished shutting down.
@@ -843,6 +885,15 @@ func (c *ChainClient) Rescan(startHash *chainhash.Hash,
 	}
 	c.watchedOutpointsMtx.Unlock()
 
+	// Subscribe to real-time notifications for these addresses.
+	for _, addr := range addrs {
+		if err := c.subscribeToAddress(addr); err != nil {
+			log.Errorf("Failed to subscribe to address %s: %v",
+				addr.EncodeAddress(), err)
+			// Continue with other addresses even if one fails.
+		}
+	}
+
 	// Get the start height from the hash.
 	startHeader, err := c.GetBlockHeader(startHash)
 	if err != nil {
@@ -898,7 +949,7 @@ func (c *ChainClient) Rescan(startHash *chainhash.Hash,
 		semaphore := make(chan struct{}, addressScanConcurrency)
 		var wg sync.WaitGroup
 
-		for i, addr := range filteredAddrs {
+		for i, addr := range addrs {
 			select {
 			case <-c.quit:
 				log.Info("Rescan aborted due to client shutdown")
@@ -1039,6 +1090,8 @@ func (c *ChainClient) scanAddressHistory(ctx context.Context,
 			return nil
 		}
 
+		// Mark the address as used to help with gap limit tracking.
+		c.markAddressUsed(addr, int32(histItem.Height))
 	}
 
 	return nil
@@ -1046,30 +1099,30 @@ func (c *ChainClient) scanAddressHistory(ctx context.Context,
 
 // NotifyReceived marks the addresses to be monitored for incoming transactions.
 // It also scans for any existing transactions to these addresses and sends
-// notifications for them.
+// notifications for them. Additionally, it subscribes to real-time notifications
+// for these addresses via the Electrum protocol.
 //
 // NOTE: This is part of the chain.Interface interface.
 func (c *ChainClient) NotifyReceived(addrs []ltcutil.Address) error {
-	// Filter out MWEB addresses as they are not supported by Electrum.
-	filteredAddrs := make([]ltcutil.Address, 0, len(addrs))
-	for _, addr := range addrs {
-		if _, isMWEB := addr.(*ltcutil.AddressMweb); isMWEB {
-			log.Tracef("Skipping MWEB address in NotifyReceived: %s",
-				addr.EncodeAddress())
-			continue
-		}
-		filteredAddrs = append(filteredAddrs, addr)
-	}
+	log.Debugf("NotifyReceived called with %d addresses", len(addrs))
 
-	log.Debugf("NotifyReceived called with %d addresses (%d filtered)",
-		len(filteredAddrs), len(addrs)-len(filteredAddrs))
-
+	// Add addresses to watched list.
 	c.watchedAddrsMtx.Lock()
-	for _, addr := range filteredAddrs {
+	for _, addr := range addrs {
 		log.Tracef("Watching address: %s", addr.EncodeAddress())
 		c.watchedAddrs[addr.EncodeAddress()] = addr
 	}
 	c.watchedAddrsMtx.Unlock()
+
+	// Subscribe to real-time notifications for these addresses.
+	// This enables immediate detection of incoming transactions.
+	for _, addr := range addrs {
+		if err := c.subscribeToAddress(addr); err != nil {
+			log.Errorf("Failed to subscribe to address %s: %v",
+				addr.EncodeAddress(), err)
+			// Continue with other addresses even if one fails.
+		}
+	}
 
 	// Scan for existing activity on these addresses in a goroutine to avoid
 	// blocking. This ensures that if funds were already sent to an address,
@@ -1080,7 +1133,7 @@ func (c *ChainClient) NotifyReceived(addrs []ltcutil.Address) error {
 
 		log.Debugf("Starting background scan for %d addresses "+
 			"(using %d concurrent workers)",
-			len(filteredAddrs), addressScanConcurrency)
+			len(addrs), addressScanConcurrency)
 
 		ctx, cancel := context.WithTimeout(
 			context.Background(), 30*time.Minute,
@@ -1091,7 +1144,7 @@ func (c *ChainClient) NotifyReceived(addrs []ltcutil.Address) error {
 		semaphore := make(chan struct{}, addressScanConcurrency)
 		var wg sync.WaitGroup
 
-		for i, addr := range filteredAddrs {
+		for i, addr := range addrs {
 			select {
 			case <-c.quit:
 				log.Info("NotifyReceived scan aborted due to client shutdown")
@@ -1120,7 +1173,7 @@ func (c *ChainClient) NotifyReceived(addrs []ltcutil.Address) error {
 		// Wait for all scans to complete.
 		wg.Wait()
 
-		log.Debugf("Finished background scan for %d addresses", len(filteredAddrs))
+		log.Debugf("Finished background scan for %d addresses", len(addrs))
 	}()
 
 	return nil
@@ -1208,6 +1261,291 @@ func (c *ChainClient) scanAddressForExistingTxs(ctx context.Context,
 		}) {
 			return nil
 		}
+
+		// Mark the address as used to help with gap limit tracking.
+		// Use height 0 for unconfirmed transactions.
+		height := int32(0)
+		if histItem.Height > 0 {
+			height = int32(histItem.Height)
+		}
+		c.markAddressUsed(addr, height)
+	}
+
+	return nil
+}
+
+// markAddressUsed records that an address has received a transaction at the
+// given height. This is used to help prevent gap limit issues.
+func (c *ChainClient) markAddressUsed(addr ltcutil.Address, height int32) {
+	addrStr := addr.EncodeAddress()
+
+	c.usedAddressesMtx.Lock()
+	defer c.usedAddressesMtx.Unlock()
+
+	// Only record the first use height.
+	if _, exists := c.usedAddresses[addrStr]; !exists {
+		c.usedAddresses[addrStr] = height
+		log.Debugf("Marked address %s as used at height %d", addrStr, height)
+	}
+}
+
+// IsAddressUsed returns true if the address has received any transactions.
+// This can be used by the wallet to check if an address should be skipped
+// during derivation due to gap limit logic.
+func (c *ChainClient) IsAddressUsed(addr ltcutil.Address) (bool, int32) {
+	c.usedAddressesMtx.RLock()
+	defer c.usedAddressesMtx.RUnlock()
+
+	height, used := c.usedAddresses[addr.EncodeAddress()]
+	return used, height
+}
+
+// GetUsedAddresses returns a map of all addresses that have received
+// transactions, along with the height at which they were first used.
+func (c *ChainClient) GetUsedAddresses() map[string]int32 {
+	c.usedAddressesMtx.RLock()
+	defer c.usedAddressesMtx.RUnlock()
+
+	// Return a copy to prevent concurrent modification.
+	result := make(map[string]int32, len(c.usedAddresses))
+	for addr, height := range c.usedAddresses {
+		result[addr] = height
+	}
+	return result
+}
+
+// subscribeToAddress creates a subscription for an address to receive
+// real-time notifications when new transactions arrive.
+func (c *ChainClient) subscribeToAddress(addr ltcutil.Address) error {
+	// Convert address to scripthash.
+	pkScript, err := scriptFromAddress(addr, c.chainParams)
+	if err != nil {
+		return fmt.Errorf("failed to get script from address: %w", err)
+	}
+
+	scripthash := ScripthashFromScript(pkScript)
+
+	// Check if already subscribed.
+	c.subscriptionsMtx.RLock()
+	_, exists := c.subscriptions[scripthash]
+	c.subscriptionsMtx.RUnlock()
+
+	if exists {
+		log.Debugf("Already subscribed to scripthash %s (address %s)",
+			scripthash, addr.EncodeAddress())
+		return nil
+	}
+
+	// Subscribe to scripthash notifications.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sub, notifChan, err := c.client.SubscribeScripthash(ctx, scripthash)
+	if err != nil {
+		return fmt.Errorf("failed to subscribe to scripthash: %w", err)
+	}
+
+	// Store subscription.
+	c.subscriptionsMtx.Lock()
+	c.subscriptions[scripthash] = sub
+	c.subscriptionsMtx.Unlock()
+
+	// Store address-to-scripthash mapping for reverse lookup.
+	c.addressToScripthashMtx.Lock()
+	c.addressToScripthash[addr.EncodeAddress()] = scripthash
+	c.addressToScripthashMtx.Unlock()
+
+	log.Infof("Subscribed to scripthash %s for address %s",
+		scripthash, addr.EncodeAddress())
+
+	// Launch notification handler in background.
+	go c.handleScripthashNotifications(scripthash, notifChan)
+
+	return nil
+}
+
+// handleScripthashNotifications handles real-time notifications for a
+// subscribed scripthash. When the status changes, it queries the updated
+// history and sends notifications for new transactions.
+func (c *ChainClient) handleScripthashNotifications(
+	scripthash string,
+	notifChan <-chan *electrum.SubscribeNotif) {
+
+	c.notificationHandlersMtx.Lock()
+	c.notificationHandlers.Add(1)
+	c.notificationHandlersMtx.Unlock()
+
+	defer c.notificationHandlers.Done()
+
+	log.Debugf("Started notification handler for scripthash %s", scripthash)
+
+	// Track the last seen status to detect changes.
+	var lastStatus string
+
+	for {
+		select {
+		case notif, ok := <-notifChan:
+			if !ok {
+				log.Debugf("Notification channel closed for scripthash %s",
+					scripthash)
+				return
+			}
+
+			// Extract status hash from notification params.
+			// Params[0] is the scripthash, Params[1] is the status hash.
+			newStatus := notif.Params[1]
+
+			// Check if status actually changed.
+			if newStatus == lastStatus {
+				log.Debugf("Status unchanged for scripthash %s, skipping",
+					scripthash)
+				continue
+			}
+
+			log.Infof("Status changed for scripthash %s: %s -> %s",
+				scripthash, lastStatus, newStatus)
+
+			lastStatus = newStatus
+
+			// Query updated history.
+			ctx, cancel := context.WithTimeout(context.Background(),
+				30*time.Second)
+			history, err := c.client.GetHistory(ctx, scripthash)
+			cancel()
+
+			if err != nil {
+				log.Errorf("Failed to get history for scripthash %s: %v",
+					scripthash, err)
+				continue
+			}
+
+			// Process the history update and send notifications for new
+			// transactions.
+			if err := c.processHistoryUpdate(scripthash, history); err != nil {
+				log.Errorf("Failed to process history update for "+
+					"scripthash %s: %v", scripthash, err)
+			}
+
+		case <-c.quit:
+			log.Debugf("Shutting down notification handler for "+
+				"scripthash %s", scripthash)
+			return
+		}
+	}
+}
+
+// processHistoryUpdate processes an updated history for a scripthash,
+// identifies new transactions, and sends notifications for them.
+func (c *ChainClient) processHistoryUpdate(scripthash string,
+	history []*electrum.GetMempoolResult) error {
+
+	// Get cached history to identify new transactions.
+	c.historyCacheMtx.RLock()
+	cachedHistory := c.historyCache[scripthash]
+	c.historyCacheMtx.RUnlock()
+
+	// Build a set of known transaction hashes.
+	knownTxs := make(map[string]bool)
+	for _, hist := range cachedHistory {
+		knownTxs[hist.Hash] = true
+	}
+
+	// Find new transactions.
+	var newTxs []*electrum.GetMempoolResult
+	for _, hist := range history {
+		if !knownTxs[hist.Hash] {
+			newTxs = append(newTxs, hist)
+		}
+	}
+
+	if len(newTxs) == 0 {
+		log.Debugf("No new transactions for scripthash %s", scripthash)
+		return nil
+	}
+
+	log.Infof("Found %d new transaction(s) for scripthash %s",
+		len(newTxs), scripthash)
+
+	// Update cache with new history.
+	c.historyCacheMtx.Lock()
+	c.historyCache[scripthash] = history
+	c.historyCacheMtx.Unlock()
+
+	// Process each new transaction.
+	for _, histItem := range newTxs {
+		txHash, err := chainhash.NewHashFromStr(histItem.Hash)
+		if err != nil {
+			log.Errorf("Failed to parse tx hash %s: %v",
+				histItem.Hash, err)
+			continue
+		}
+
+		// Fetch full transaction.
+		ctx, cancel := context.WithTimeout(context.Background(),
+			30*time.Second)
+		tx, err := c.client.GetTransactionMsgTx(ctx, txHash)
+		cancel()
+
+		if err != nil {
+			log.Errorf("Failed to get transaction %s: %v", txHash, err)
+			continue
+		}
+
+		// Prepare block metadata if transaction is confirmed.
+		var block *wtxmgr.BlockMeta
+		if histItem.Height > 0 {
+			blockHash, err := c.GetBlockHash(int64(histItem.Height))
+			if err != nil {
+				log.Errorf("Failed to get block hash for height %d: %v",
+					histItem.Height, err)
+				continue
+			}
+
+			block = &wtxmgr.BlockMeta{
+				Block: wtxmgr.Block{
+					Hash:   *blockHash,
+					Height: int32(histItem.Height),
+				},
+			}
+		}
+
+		// Send RelevantTx notification.
+		log.Infof("Sending RelevantTx for new tx %s at height %d "+
+			"(via subscription)", txHash, histItem.Height)
+
+		if !c.sendNotification(chain.RelevantTx{
+			TxRecord: &wtxmgr.TxRecord{
+				MsgTx:    *tx,
+				Hash:     *txHash,
+				Received: time.Now(),
+			},
+			Block: block,
+		}) {
+			return fmt.Errorf("notification channel full or client shutting down")
+		}
+
+		// Mark the address as used. Look up address from scripthash.
+		c.addressToScripthashMtx.RLock()
+		for addrStr, sh := range c.addressToScripthash {
+			if sh == scripthash {
+				c.addressToScripthashMtx.RUnlock()
+				// Parse address string back to ltcutil.Address
+				c.watchedAddrsMtx.RLock()
+				if addr, ok := c.watchedAddrs[addrStr]; ok {
+					c.watchedAddrsMtx.RUnlock()
+					height := int32(0)
+					if histItem.Height > 0 {
+						height = int32(histItem.Height)
+					}
+					c.markAddressUsed(addr, height)
+				} else {
+					c.watchedAddrsMtx.RUnlock()
+				}
+				goto nextTx
+			}
+		}
+		c.addressToScripthashMtx.RUnlock()
+	nextTx:
 	}
 
 	return nil
@@ -1573,14 +1911,10 @@ func (c *ChainClient) handleNewHeader(header *SubscribeHeadersResult) {
 func (c *ChainClient) checkAddressesInRange(ctx context.Context,
 	startHeight, endHeight int32) {
 
-	// Get snapshot of watched addresses, filtering out MWEB addresses.
+	// Get snapshot of watched addresses.
 	c.watchedAddrsMtx.RLock()
 	addrs := make([]ltcutil.Address, 0, len(c.watchedAddrs))
 	for _, addr := range c.watchedAddrs {
-		// Skip MWEB addresses - they're not supported by Electrum.
-		if _, isMWEB := addr.(*ltcutil.AddressMweb); isMWEB {
-			continue
-		}
 		addrs = append(addrs, addr)
 	}
 	c.watchedAddrsMtx.RUnlock()
@@ -1684,6 +2018,9 @@ func (c *ChainClient) checkAddressesInRange(ctx context.Context,
 			}) {
 				return
 			}
+
+			// Mark the address as used to help with gap limit tracking.
+			c.markAddressUsed(addr, itemHeight)
 		}
 	}
 }
@@ -1696,10 +2033,6 @@ func (c *ChainClient) checkWatchedAddresses(ctx context.Context,
 	c.watchedAddrsMtx.RLock()
 	addrs := make([]ltcutil.Address, 0, len(c.watchedAddrs))
 	for _, addr := range c.watchedAddrs {
-		// Skip MWEB addresses - they're not supported by Electrum.
-		if _, isMWEB := addr.(*ltcutil.AddressMweb); isMWEB {
-			continue
-		}
 		addrs = append(addrs, addr)
 	}
 	c.watchedAddrsMtx.RUnlock()

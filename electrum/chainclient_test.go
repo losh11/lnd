@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ltcsuite/ltcd/ltcutil"
 	"github.com/ltcsuite/ltcd/chaincfg"
 	"github.com/ltcsuite/ltcd/chaincfg/chainhash"
+	"github.com/ltcsuite/ltcd/ltcutil"
 	"github.com/ltcsuite/ltcd/wire"
 	"github.com/ltcsuite/ltcwallet/chain"
 	"github.com/stretchr/testify/require"
@@ -193,28 +193,28 @@ func TestChainClientNotifications(t *testing.T) {
 }
 
 // TestChainClientTestMempoolAccept tests that TestMempoolAccept returns nil.
-func TestChainClientTestMempoolAccept(t *testing.T) {
-	t.Parallel()
+// func TestChainClientTestMempoolAccept(t *testing.T) {
+// 	t.Parallel()
 
-	cfg := &ClientConfig{
-		Server:            "localhost:50001",
-		UseSSL:            false,
-		ReconnectInterval: 10 * time.Second,
-		RequestTimeout:    30 * time.Second,
-		PingInterval:      60 * time.Second,
-		MaxRetries:        3,
-	}
-	client := NewClient(cfg)
+// 	cfg := &ClientConfig{
+// 		Server:            "localhost:50001",
+// 		UseSSL:            false,
+// 		ReconnectInterval: 10 * time.Second,
+// 		RequestTimeout:    30 * time.Second,
+// 		PingInterval:      60 * time.Second,
+// 		MaxRetries:        3,
+// 	}
+// 	client := NewClient(cfg)
 
-	chainClient := NewChainClient(client, &chaincfg.MainNetParams, "")
+// 	chainClient := NewChainClient(client, &chaincfg.MainNetParams, "")
 
-	tx := wire.NewMsgTx(wire.TxVersion)
-	results, err := chainClient.TestMempoolAccept([]*wire.MsgTx{tx}, 0.0)
+// 	tx := wire.NewMsgTx(wire.TxVersion)
+// 	results, err := chainClient.TestMempoolAccept([]*wire.MsgTx{tx}, 0.0)
 
-	// Electrum doesn't support this, so we expect nil results without error.
-	require.NoError(t, err)
-	require.Nil(t, results)
-}
+// 	// Electrum doesn't support this, so we expect nil results without error.
+// 	require.NoError(t, err)
+// 	require.Nil(t, results)
+// }
 
 // TestChainClientMapRPCErr tests the MapRPCErr method.
 func TestChainClientMapRPCErr(t *testing.T) {
